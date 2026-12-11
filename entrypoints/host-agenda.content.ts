@@ -61,7 +61,7 @@ export default defineContentScript({
         if (deliveryStarted || Date.now() - joinedAt >= 45_000) return;
       }
 
-      const title = meetingName(code, !inCall) ?? lookup?.request.title;
+      const title = meetingName(code) ?? lookup?.request.title;
       if (!title) return;
       const email =
         accountEmail() ??
@@ -91,7 +91,7 @@ export default defineContentScript({
         joinedAt !== undefined &&
         Date.now() - joinedAt < 45_000 &&
         (!email || (accountEmail() ?? email) === email) &&
-        (meetingName(code, false) ?? title) === title;
+        (meetingName(code) ?? title) === title;
       void (async () => {
         const agenda = await prepared.result;
         if (

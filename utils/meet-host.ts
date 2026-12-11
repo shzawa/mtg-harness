@@ -1,7 +1,7 @@
 import { control, pause, togglePanelShortcut, visible } from './meet-chat';
 import { normalizeTitle } from './calendar';
 
-export function meetingName(code: string, lobby: boolean): string | undefined {
+export function meetingName(code: string): string | undefined {
   const titles: (string | null | undefined)[] = [];
   for (const el of document.querySelectorAll<HTMLElement>('[data-meeting-title]'))
     if (visible(el) || (el.dataset.meetingTitle && getComputedStyle(el).display === 'contents'))
@@ -15,10 +15,6 @@ export function meetingName(code: string, lobby: boolean): string | undefined {
   for (const el of document.querySelectorAll<HTMLElement>('.u6vdEc'))
     if (visible(el)) titles.push(el.innerText);
   titles.push(details?.innerText);
-  if (lobby)
-    titles.push(
-      ...[...document.querySelectorAll<HTMLElement>('h1')].filter(visible).map((h) => h.innerText),
-    );
   return titles
     .map((value) => normalizeTitle(value ?? ''))
     .find(

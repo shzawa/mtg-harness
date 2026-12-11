@@ -44,10 +44,13 @@ async function readDayTab(
   if (tab.id === undefined) return null;
   const id = tab.id;
   let owned = true;
+  let closing: Promise<void> | undefined;
   const close = () => {
-    if (!owned) return;
-    owned = false;
-    return browser.tabs.remove(id).catch(() => {});
+    if (owned) {
+      owned = false;
+      closing = browser.tabs.remove(id).catch(() => {});
+    }
+    return closing;
   };
   const removed = (tabId: number) => {
     if (tabId === id) owned = false;

@@ -212,6 +212,7 @@ describe(
     });
 
     it('opens the day in the foreground and caches only the description before joining', async () => {
+      events = [dayEvent({ ignoreFirstClick: true })];
       const ordinary = await context.newPage();
       await ordinary.goto(defaultDay);
       delay = 1200;
@@ -221,7 +222,7 @@ describe(
       expect(helper.url()).toBe(defaultDay);
       expect(await helper.evaluate(() => document.visibilityState)).toBe('visible');
       await closedDays(1, ordinary);
-      expect(clicks).toEqual(['occurrence-one']);
+      expect(clicks).toEqual(['occurrence-one', 'occurrence-one']);
       expect(await page.locator('#join').isVisible()).toBe(true);
       expect(await observedPosts(page)).toEqual([]);
       expect(ordinary.isClosed()).toBe(false);
@@ -253,10 +254,10 @@ describe(
 
     it('posts once across simultaneous hosts, reload and rejoin, then posts for a new occurrence', async () => {
       const [a, b] = await Promise.all([room(), room()]);
+      await closedDays(2);
       await Promise.all([enter(a), enter(b)]);
       const messages = async () => [...(await observedPosts(a)), ...(await observedPosts(b))];
       await expect.poll(messages).toEqual([expectedPost]);
-      await closedDays(2);
       await a.reload();
       await enter(a);
       await closedDays(3);
@@ -555,11 +556,11 @@ describe(
     it('hands a draft to only one tab and respects a draft the host clears', async () => {
       await resetSettings();
       const [a, b] = await Promise.all([room(), room()]);
+      await closedDays(2);
       await Promise.all([enter(a), enter(b)]);
       const drafts = async () =>
         Promise.all([a.locator('textarea').inputValue(), b.locator('textarea').inputValue()]);
       await expect.poll(async () => (await drafts()).filter(Boolean)).toEqual([expectedPost]);
-      await closedDays(2);
       const drafted = (await drafts())[0] ? a : b;
       await drafted.locator('textarea').fill('');
       await drafted.locator('#leave').click();

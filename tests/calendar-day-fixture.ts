@@ -14,6 +14,7 @@ export interface DayEvent {
   end?: number;
   allDay?: boolean;
   popupQuery?: boolean;
+  ignoreFirstClick?: boolean;
   when?: string;
 }
 export function dayEvent(overrides: Partial<DayEvent> = {}): DayEvent {
@@ -51,12 +52,14 @@ export function dayPage(events: DayEvent[], email: string, delay: number): strin
       const line = node('span',{class:'KcY3wb','aria-hidden':'true'});
       line.append(node('span',{class:ev.allDay?'WBi6vc':'I0UMhf'},ev.title)); button.append(line);
       document.querySelector('#grid').append(chip);
+      let attempts = 0;
       button.onclick = () => {
+        window.fixtureChipClicked(ev.id);
+        if (++attempts === 1 && ev.ignoreFirstClick) return;
         if (ev.popupQuery) {
           const url = new URL(location.href);
           url.searchParams.set('eid',ev.id); history.replaceState(null,'',url);
         }
-        window.fixtureChipClicked(ev.id);
         setTimeout(() => {
           document.querySelector('.pdqVLc')?.remove();
           const detail = node('div',{class:'pdqVLc',role:'dialog'});

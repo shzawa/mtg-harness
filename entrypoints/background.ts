@@ -1,11 +1,15 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
 import { getAgendaMode } from '../utils/agenda-settings';
-import { calendarPort, meetingCode, type CalendarLookup } from '../utils/calendar';
+import { calendarPort, meetingCode, type Agenda, type CalendarLookup } from '../utils/calendar';
 import { lookupInCalendar } from '../utils/calendar-tab';
 import { isChatUrl } from '../utils/embedded-chat';
 
+const meetOrigin = 'https://meet.google.com';
+
 export default defineBackground(() => {
+  const calendarQueue = new Map<number, Promise<Agenda | null>>();
+
   browser.runtime.onInstalled.addListener(async () => {
     // Drop credentials from the original Calendar API preview.
     await browser.storage.local.remove('calendarConnection');
@@ -14,12 +18,11 @@ export default defineBackground(() => {
 
   browser.runtime.onConnect.addListener((port) => {
     const sender = port.sender;
-    const code = meetingCode(sender?.url ?? '');
     if (
       port.name !== calendarPort ||
       sender?.id !== browser.runtime.id ||
       sender.frameId !== 0 ||
-      !code ||
+      URL.parse(sender.url ?? '')?.origin !== meetOrigin ||
       sender.tab?.id === undefined
     )
       return;
@@ -28,15 +31,30 @@ export default defineBackground(() => {
     port.onDisconnect.addListener(() => cancellation.abort());
     const receive = (request: CalendarLookup) => {
       port.onMessage.removeListener(receive);
-      void (async () => {
-        if (request.code !== code || !request.title?.trim() || (await getAgendaMode()) === 'off')
-          return null;
-        return lookupInCalendar(request, meetingTab, cancellation.signal);
-      })()
-        .catch(() => null)
-        .then((agenda) => {
-          if (!cancellation.signal.aborted) port.postMessage(agenda);
-        });
+      // The sender URL can reflect the original document through Meet's client-side navigation.
+      if (
+        typeof request.code !== 'string' ||
+        meetingCode(meetOrigin + '/' + request.code) !== request.code ||
+        !request.title?.trim()
+      ) {
+        port.postMessage(null);
+        return;
+      }
+
+      // Within a window each lookup needs the foreground until its own Calendar tab closes.
+      const previous = calendarQueue.get(meetingTab.windowId) ?? Promise.resolve(null);
+      const lookup = previous
+        .then(async () => {
+          if (cancellation.signal.aborted || (await getAgendaMode()) === 'off') return null;
+          return lookupInCalendar(request, meetingTab, cancellation.signal);
+        })
+        .catch(() => null);
+      calendarQueue.set(meetingTab.windowId, lookup);
+      void lookup.then((agenda) => {
+        if (calendarQueue.get(meetingTab.windowId) === lookup)
+          calendarQueue.delete(meetingTab.windowId);
+        if (!cancellation.signal.aborted) port.postMessage(agenda);
+      });
     };
     port.onMessage.addListener(receive);
   });
@@ -45,7 +63,7 @@ export default defineBackground(() => {
     if (sender.id !== browser.runtime.id || sender.tab?.id === undefined || !sender.url) return;
     if (request.type === 'chat-document' && sender.frameId && isChatUrl(sender.url))
       return Promise.resolve(sender.documentId);
-    if (sender.frameId !== 0 || !meetingCode(sender.url)) return;
+    if (sender.frameId !== 0 || URL.parse(sender.url)?.origin !== meetOrigin) return;
     if (
       request.type === 'frame-command' &&
       typeof request.documentId === 'string' &&

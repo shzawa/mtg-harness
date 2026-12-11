@@ -239,6 +239,28 @@ function conferenceLinks(root: HTMLElement) {
   return { codes, otherConference };
 }
 
+async function openDetails(
+  title: string,
+  findButton: () => HTMLElement | undefined,
+  active: () => boolean,
+  signal: AbortSignal,
+): Promise<HTMLElement | undefined> {
+  // The chip can appear before Calendar handles clicks, or be replaced as the grid loads.
+  for (const wait of [800, 2200]) {
+    if (!active()) return;
+    const open = popup(title);
+    if (open) return open;
+    const button = findButton();
+    if (button?.isConnected && visible(button)) {
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      button.focus({ preventScroll: true });
+      button.click();
+    }
+    const detail = await waitFor(() => popup(title), signal, wait);
+    if (detail) return detail;
+  }
+}
+
 export async function readCalendarPopup(
   request: CalendarLookup,
   signal: AbortSignal,
@@ -283,10 +305,13 @@ export async function readCalendarPopup(
   const matches = candidates(request.title, clock, now);
 
   let linked: Agenda | undefined, byName: Agenda | undefined;
-  for (const { chip, button, inWindow, start } of matches.values()) {
-    if (!active() || !button.isConnected || !visible(button)) return null;
-    button.click();
-    const detail = await waitFor(() => popup(request.title), signal, 3000);
+  for (const [key, { chip, inWindow, start }] of matches) {
+    const detail = await openDetails(
+      request.title,
+      () => candidates(request.title, clock, now).get(key)?.button,
+      active,
+      signal,
+    );
     if (!detail || !active()) return null;
     if (
       !(await waitFor(
