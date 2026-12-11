@@ -5,7 +5,10 @@ export default defineConfig({
   manifestVersion: 3,
   manifest: {
     name: 'MTG Harness',
-    description: 'Google Meet の /meet/ で始まるページを閉じる前に確認を表示します。',
+    description:
+      'Google Meet の離脱を確認し、自分が主催する会議にカレンダーの説明を自動投稿できます。',
+    permissions: ['storage', 'identity'],
+    host_permissions: ['https://www.googleapis.com/*'],
   },
   vite: () => ({
     plugins: [licensePlugin()],

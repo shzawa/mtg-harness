@@ -1,8 +1,8 @@
 {
   "name": "mtg-harness",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "private": true,
-  "description": "Google Meet の /meet/ で始まるページの誤った閉鎖を防ぐブラウザ拡張",
+  "description": "Google Meet の離脱確認と、主催する会議へのカレンダー説明文の自動投稿",
   "license": "MIT",
   "type": "module",
   "scripts": {
