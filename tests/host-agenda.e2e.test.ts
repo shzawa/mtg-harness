@@ -5,53 +5,47 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type BrowserContext, type Page, type Worker } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import {
+  dayEvent,
+  dayPage,
+  expectedPost,
+  hostEmail,
+  roomName,
+  roomUrl,
+  type DayEvent,
+} from './calendar-day-fixture.ts';
+
 const path = fileURLToPath(new URL('../.output/chrome-mv3/', import.meta.url));
-const meet = 'https://meet.google.com/abc-defg-hij';
-const email = 'host@example.test';
-const clientId = 'fixture.apps.googleusercontent.com';
-const description = '議題<br>資料：<a href="https://example.test/doc">メモ</a>';
-const posted = '議題\n資料：メモ (https://example.test/doc)';
+
 let context: BrowserContext;
 let worker: Worker;
 let profile: string;
+let events: DayEvent[], days: Page[], clicks: string[], delay: number;
+let accountFor: (url: URL) => string;
+const defaultDay = 'https://calendar.google.com/calendar/u/0/r/day?pli=1';
 
-interface FixtureEvent {
-  id: string;
-  etag: string;
-  hangoutLink: string;
-  organizer: { email: string; self: boolean };
-  description: string;
-  start: { dateTime: string };
-  end: { dateTime: string };
-}
 type TestWorker = typeof globalThis & {
   chrome: {
-    storage: Record<
-      'local' | 'session',
-      { set(value: object): Promise<void>; clear(): Promise<void> }
-    >;
+    storage: { local: { clear(): Promise<void>; set(value: object): Promise<void> } };
+    runtime: { getManifest(): { permissions: string[]; host_permissions?: string[] } };
+    tabs: {
+      query(_: object): Promise<{ id: number; active: boolean }[]>;
+      update(id: number, props: { active: boolean }): Promise<unknown>;
+    };
   };
-  fixtureEvent: FixtureEvent;
-  calendarRequests: number;
 };
-function calendarEvent(changes: Partial<FixtureEvent> = {}): FixtureEvent {
-  return {
-    id: 'first-instance',
-    etag: '"fixture-revision"',
-    hangoutLink: meet,
-    organizer: { email, self: true },
-    description,
-    start: { dateTime: new Date(Date.now() - 60_000).toISOString() },
-    end: { dateTime: new Date(Date.now() + 30 * 60_000).toISOString() },
-    ...changes,
-  };
-}
-async function setEvent(changes: Partial<FixtureEvent>) {
-  await worker.evaluate((event) => {
-    (globalThis as TestWorker).fixtureEvent = event;
-  }, calendarEvent(changes));
-}
 
+async function closedDays(count: number, exclude?: Page) {
+  await expect
+    .poll(
+      () => {
+        const helpers = days.filter((p) => p !== exclude);
+        return helpers.length === count && helpers.every((p) => p.isClosed());
+      },
+      { timeout: 10000 },
+    )
+    .toBe(true);
+}
 const composer = (rich: boolean, limit?: number) => `
   <form onsubmit="return false">${
     rich
@@ -72,6 +66,7 @@ const composer = (rich: boolean, limit?: number) => `
     };
   </script>`;
 interface Room {
+  url?: string;
   account?: string;
   role?: string;
   framed?: boolean;
@@ -79,7 +74,8 @@ interface Room {
   draft?: string;
 }
 async function room({
-  account = email,
+  account = hostEmail,
+  url = roomUrl,
   role = '会議の主催者',
   framed = false,
   limit,
@@ -93,7 +89,7 @@ async function room({
     route.fulfill({
       contentType: 'text/html',
       body: `
-    <!doctype html><html lang="ja"><meta charset="utf-8">
+    <!doctype html><html lang="ja"><meta charset="utf-8"><title>Meet - ${roomName}</title>
     <aside id="account"><span>${account}</span><button>アカウントを切り替え</button></aside>
     <button id="join">参加</button>
     <main id="call" hidden>
@@ -110,6 +106,7 @@ async function room({
       for (const [button,panel] of [['people','roster'],['chat','panel']]) {
         el(button).onclick = () => {
           el(panel).hidden = !el(panel).hidden;
+          if (!el(panel).hidden) el(button).setAttribute('data-was-open','');
           el(button).setAttribute('aria-pressed', String(!el(panel).hidden));
         };
       }
@@ -123,7 +120,7 @@ async function room({
         body: '<!doctype html><meta charset="utf-8">' + composer(true),
       }),
     );
-  await page.goto(meet);
+  await page.goto(url);
   if (draft)
     await page.locator('textarea').evaluate((input, value) => {
       (input as HTMLTextAreaElement).value = value;
@@ -139,7 +136,7 @@ async function observedPosts(page: Page) {
 
 describe(
   'automatic meeting agenda in the built extension',
-  { concurrent: false, timeout: 15_000 },
+  { concurrent: false, timeout: 20000 },
   () => {
     beforeAll(async () => {
       profile = await mkdtemp(join(tmpdir(), 'mtg-agenda-'));
@@ -147,50 +144,47 @@ describe(
         channel: 'chromium',
         headless: true,
         ignoreDefaultArgs: ['--disable-extensions'],
-        args: [`--disable-extensions-except=${path}`, `--load-extension=${path}`],
+        args: [
+          `--disable-extensions-except=${path}`,
+          `--load-extension=${path}`,
+          '--no-proxy-server',
+          '--host-resolver-rules=MAP * ~NOTFOUND',
+        ],
       });
-      context.setDefaultTimeout(5_000);
+      context.setDefaultTimeout(5000);
       worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+      await context.exposeBinding('fixtureDayLoaded', ({ page }) => {
+        days.push(page);
+      });
+      await context.exposeBinding('fixtureChipClicked', (_source, id: string) => {
+        clicks.push(id);
+      });
+      await context.route('https://calendar.google.com/**', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: dayPage(events, accountFor(new URL(route.request().url())), delay),
+        }),
+      );
     });
     beforeEach(async () => {
-      await worker.evaluate(
-        async ({ email, clientId, event }) => {
-          const world = globalThis as TestWorker;
-          await world.chrome.storage.local.clear();
-          await world.chrome.storage.session.set({
-            calendarGrant: { email, clientId, token: 'fixture', expires: Date.now() + 3600_000 },
-          });
-          await world.chrome.storage.local.set({ calendarConnection: { email, clientId } });
-          world.fixtureEvent = event;
-          world.calendarRequests = 0;
-          world.fetch = async (input, init) => {
-            const url = new URL(String(input));
-            const events = '/calendar/v3/calendars/primary/events';
-            if (
-              url.origin !== 'https://www.googleapis.com' ||
-              new Headers(init?.headers).get('Authorization') !== 'Bearer fixture'
-            )
-              throw new Error('Unexpected request');
-            const { description, ...metadata } = world.fixtureEvent;
-            if (url.pathname === events) {
-              world.calendarRequests++;
-              return Response.json({ items: [metadata] });
-            }
-            if (url.pathname === events + '/' + metadata.id)
-              return Response.json({ description, etag: metadata.etag });
-            throw new Error('Unexpected calendar resource');
-          };
-        },
-        { email, clientId, event: calendarEvent() },
-      );
+      events = [dayEvent()];
+      clicks = [];
+      days = [];
+      delay = 0;
+      accountFor = () => hostEmail;
+      await worker.evaluate(async () => {
+        const { local } = (globalThis as TestWorker).chrome.storage;
+        await local.clear();
+        await local.set({ agendaPostingEnabled: true });
+      });
     });
     afterEach(async () => {
       if (context)
         await Promise.all(
           context
             .pages()
-            .filter((p) => p.url() !== 'about:blank')
-            .map((p) => p.close()),
+            .filter((p) => p.url() !== 'about:blank' && !p.isClosed())
+            .map((p) => p.close().catch(() => {})),
         );
     });
     afterAll(async () => {
@@ -201,64 +195,237 @@ describe(
       }
     });
 
-    it('posts once after the host joins, including simultaneous tabs, reload and a new recurrence', async () => {
+    it('opens a separate inactive day tab, copies only the description and leaves the existing calendar alone', async () => {
+      const ordinary = await context.newPage();
+      await ordinary.goto(defaultDay);
+      const page = await room();
+      await expect.poll(() => days.length).toBe(1);
+      const activeTab = () =>
+        worker.evaluate(
+          async () =>
+            (
+              await (globalThis as TestWorker).chrome.tabs.query({
+                active: true,
+                currentWindow: true,
+              })
+            )[0]?.id,
+        );
+      const before = await activeTab();
+      expect(clicks).toEqual([]);
+      delay = 450;
+      await enter(page);
+      await expect.poll(() => clicks).toEqual(['occurrence-one']);
+      expect(await activeTab()).toBe(before);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      await closedDays(1, ordinary);
+      expect(days[1]?.url()).toBe(defaultDay);
+      expect(ordinary.isClosed()).toBe(false);
+      expect(await ordinary.locator('.pdqVLc').count()).toBe(0);
+    });
+
+    it('posts once across simultaneous hosts, reload and rejoin, then posts for a new occurrence', async () => {
       const [a, b] = await Promise.all([room(), room()]);
-      expect(await worker.evaluate(() => (globalThis as TestWorker).calendarRequests)).toBe(0);
       await Promise.all([enter(a), enter(b)]);
       const messages = async () => [...(await observedPosts(a)), ...(await observedPosts(b))];
-      await expect.poll(messages).toEqual([posted]);
+      await expect.poll(messages).toEqual([expectedPost]);
+      await closedDays(2);
       await a.reload();
       await enter(a);
-      await expect
-        .poll(() => worker.evaluate(() => (globalThis as TestWorker).calendarRequests))
-        .toBeGreaterThanOrEqual(3);
+      await closedDays(3);
       expect(await observedPosts(a)).toEqual([]);
-      await setEvent({ id: 'second-instance', description: '次回の議題' });
+      const earlier = await observedPosts(b);
+      await b.locator('#leave').click();
+      await b.locator('#join').waitFor();
+      await enter(b);
+      await closedDays(4);
+      expect(await observedPosts(b)).toEqual(earlier);
+      events = [dayEvent({ id: 'next-instance', description: '次回の議題' })];
       await b.locator('#leave').click();
       await b.locator('#join').waitFor();
       await enter(b);
       await expect.poll(() => observedPosts(b)).toContain('次回の議題');
     });
 
-    it.each([
-      ['different signed-in Meet account', { account: 'guest@example.test' }, {}],
-      ['calendar invitee', {}, { organizer: { self: false, email: 'other@example.test' } }],
-      ['Meet co-host', { role: '共同主催者' }, {}],
-      ['empty description', {}, { description: ' <br> ' }],
-      ['unrelated conference', {}, { hangoutLink: 'https://meet.google.com/xyz-qrst-uvw' }],
-    ] as const)('skips %s', async (_case, settings, changes) => {
-      await setEvent(changes);
-      const page = await room(settings);
+    it('compares exact names and checks the conference link outside the description', async () => {
+      events = [
+        dayEvent({ id: 'other-title', title: roomName + '（仮）' }),
+        dayEvent({
+          id: 'other-room',
+          link: 'https://meet.google.com/xyz-qrst-uvw',
+          description: `<a href="${roomUrl}">別の部屋へのメモ</a>`,
+        }),
+        dayEvent({
+          id: 'correct',
+          popupQuery: true,
+          link: 'https://www.google.com/url?q=' + encodeURIComponent(roomUrl + '?authuser=1'),
+        }),
+      ];
+      const page = await room();
       await enter(page);
-      await page.waitForTimeout(1000);
-      expect(await observedPosts(page)).toEqual([]);
-      expect(await page.locator('#panel').isHidden()).toBe(true);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      expect(clicks).toEqual(['other-room', 'correct']);
     });
 
-    it('preserves a user draft and stops when the user leaves during lookup', async () => {
-      const page = await room({ draft: '書きかけ' });
+    it('uses the displayed room name when the browser tab only contains the meeting code', async () => {
+      const title = '表示された会議名';
+      events = [dayEvent({ title })];
+      const page = await room();
+      await page.evaluate((name) => {
+        document.title = 'Meet - abc-defg-hij';
+        const heading = document.createElement('h1');
+        heading.dataset.meetingTitle = name;
+        heading.textContent = name;
+        document.querySelector('#call')!.append(heading);
+      }, title);
       await enter(page);
-      await expect
-        .poll(() => worker.evaluate(() => (globalThis as TestWorker).calendarRequests))
-        .toBe(1);
-      expect(await page.locator('textarea').inputValue()).toBe('書きかけ');
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+    });
+
+    it('skips a day with no exact title match without clicking other events', async () => {
+      events = [dayEvent({ title: roomName + '（別件）' })];
+      const page = await room();
+      await enter(page);
+      await closedDays(1);
+      expect(clicks).toEqual([]);
       expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it('closes a helper redirected to sign-in', async () => {
+      await context.route(
+        defaultDay,
+        (route) =>
+          route.fulfill({
+            status: 302,
+            headers: { location: 'https://accounts.google.com/ServiceLogin' },
+          }),
+        { times: 1 },
+      );
+      const page = await room();
+      const opened = context.waitForEvent('page');
+      await enter(page);
+      const tab = await opened;
+      await expect.poll(() => tab.isClosed(), { timeout: 10000 }).toBe(true);
+      expect(clicks).toEqual([]);
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it.each([
+      ['same code on two eligible events', () => [dayEvent(), dayEvent({ id: 'overlap' })]],
+      [
+        'two titles without a conference link',
+        () => [
+          dayEvent({ link: '', allDay: true }),
+          dayEvent({ id: 'other', link: '', allDay: true }),
+        ],
+      ],
+      [
+        'a different conference provider',
+        () => [dayEvent({ link: 'https://example.zoom.us/j/12345', allDay: true })],
+      ],
+      [
+        'a different room code',
+        () => [dayEvent({ link: 'https://meet.google.com/xyz-qrst-uvw', allDay: true })],
+      ],
+      [
+        'an unrecognized Meet invite link',
+        () => [dayEvent({ link: 'https://meet.google.com/lookup/other', allDay: true })],
+      ],
+      [
+        'hidden or blank description',
+        () => [dayEvent({ description: ' <br><span style="display:none">非表示</span> ' })],
+      ],
+      ['no description field', () => [dayEvent({ description: '' })]],
+    ] as const)('skips %s', async (_label, fixture) => {
+      events = fixture();
+      const page = await room();
+      await enter(page);
+      await closedDays(1);
+      expect(clicks.length).toBeGreaterThan(0);
+      expect(await page.locator('#panel').isHidden()).toBe(true);
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it('uses a unique same-name event without a Meet link when its time matches', async () => {
+      const now = Date.now();
+      events = [
+        dayEvent({ id: 'past', start: now - 7200000, end: now - 3600000 }),
+        dayEvent({ id: 'current', link: '', start: now - 60000, end: now + 60000 }),
+      ];
+      const page = await room();
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      expect(clicks).toEqual(['current']);
+    });
+
+    it('copies the sole same-name description when the account matches and the popup has no join link', async () => {
+      events = [dayEvent({ link: '' })];
+      const page = await room();
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+    });
+
+    it.each(['共同主催者', 'Guest'])('does not read Calendar for a %s', async (role) => {
+      const page = await room({ role });
+      await enter(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#people')?.getAttribute('aria-pressed') === 'false' &&
+          document.querySelector('#people')?.hasAttribute('data-was-open'),
+      );
+      expect(days).toEqual([]);
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it('opens the Meet account index and retries an account mismatch by email', async () => {
+      accountFor = (url) =>
+        url.searchParams.get('authuser') === hostEmail ? hostEmail : 'another@example.test';
+      const page = await room({ url: roomUrl + '?authuser=1' });
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      expect(new URL(days[0]!.url()).pathname).toBe('/calendar/u/1/r/day');
+      expect(new URL(days[1]!.url()).searchParams.get('authuser')).toBe(hostEmail);
+      expect(clicks).toEqual(['occurrence-one']);
+      await closedDays(2);
+    });
+
+    it('skips when Calendar is signed into another account', async () => {
+      accountFor = () => 'another@example.test';
+      const page = await room();
+      await enter(page);
+      await closedDays(2);
+      expect(clicks).toEqual([]);
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it('preserves a draft and cancels the helper when the host leaves during popup loading', async () => {
+      const first = await room({ draft: '書きかけ' });
+      await enter(first);
+      await first.waitForTimeout(650);
+      expect(await first.locator('textarea').inputValue()).toBe('書きかけ');
+      expect(days).toEqual([]);
+      delay = 1600;
       const second = await room();
-      await worker.evaluate(() => {
-        const original = globalThis.fetch;
-        globalThis.fetch = async (...args) => {
-          const response = await original(...args);
-          await new Promise((resolve) => setTimeout(resolve, 600));
-          return response;
-        };
-      });
       await enter(second);
-      await expect
-        .poll(() => worker.evaluate(() => (globalThis as TestWorker).calendarRequests))
-        .toBe(2);
+      await expect.poll(() => clicks.length).toBe(1);
       await second.locator('#leave').click();
-      await second.waitForTimeout(900);
+      await closedDays(1);
       expect(await observedPosts(second)).toEqual([]);
+      expect(await observedPosts(first)).toEqual([]);
+    });
+
+    it('stops if the user takes over the helper and leaves that tab open', async () => {
+      delay = 1500;
+      const page = await room();
+      await enter(page);
+      await expect.poll(() => clicks.length).toBe(1);
+      await worker.evaluate(async () => {
+        const { tabs } = (globalThis as TestWorker).chrome;
+        const helper = (await tabs.query({})).sort((a, b) => b.id - a.id)[0]!;
+        await tabs.update(helper.id, { active: true });
+      });
+      await days[0]!.locator('#xDetDlgDesc').waitFor();
+      expect(days[0]!.isClosed()).toBe(false);
+      expect(await observedPosts(page)).toEqual([]);
     });
 
     it('sends through an embedded Google Chat frame', async () => {
@@ -266,7 +433,7 @@ describe(
       await enter(page);
       await expect
         .poll(() => page.frameLocator('#panel iframe').locator('#messages li').allTextContents())
-        .toEqual([posted]);
+        .toEqual([expectedPost]);
     });
 
     it('recognizes the English controls and the local host row', async () => {
@@ -288,25 +455,40 @@ describe(
           document.querySelector(selector)!.setAttribute('aria-label', label);
       });
       await enter(page);
-      await expect.poll(() => observedPosts(page)).toEqual([posted]);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
     });
 
-    it('turns off posting when disconnected in the extension options', async () => {
+    it('defaults to off and enables posting with a single checkbox and storage permission', async () => {
+      await worker.evaluate(() => (globalThis as TestWorker).chrome.storage.local.clear());
+      const manifest = await worker.evaluate(() =>
+        (globalThis as TestWorker).chrome.runtime.getManifest(),
+      );
+      expect(manifest.permissions).toEqual(['storage']);
+      expect(manifest.host_permissions ?? []).toEqual([]);
       const options = await context.newPage();
       await options.goto(new URL('/options.html', worker.url()).href);
-      await options.locator('#disconnect').click();
-      await expect
-        .poll(() => options.locator('#status').textContent())
-        .toBe('自動投稿はオフです。');
+      const box = options.locator('#enabled');
+      await expect.poll(() => box.isEnabled()).toBe(true);
+      expect(await box.isChecked()).toBe(false);
       const page = await room();
       await enter(page);
-      await page.waitForTimeout(750);
-      expect(await worker.evaluate(() => (globalThis as TestWorker).calendarRequests)).toBe(0);
-      expect(await page.locator('#panel').isHidden()).toBe(true);
+      await page.waitForTimeout(650);
+      expect(days).toEqual([]);
+      await page.locator('#leave').click();
+      await box.check();
+      await expect
+        .poll(() => options.locator('#status').textContent())
+        .toBe('自動投稿をオンにしました。');
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      await box.uncheck();
+      await expect
+        .poll(() => options.locator('#status').textContent())
+        .toBe('自動投稿をオフにしました。');
     });
 
     it('posts long descriptions in order without breaking a surrogate pair', async () => {
-      await setEvent({ description: '12345😀議事録ABC' });
+      events = [dayEvent({ description: '12345😀議事録ABC' })];
       const page = await room({ limit: 6 });
       await enter(page);
       await expect.poll(() => observedPosts(page)).toEqual(['12345', '😀議事録A', 'BC']);

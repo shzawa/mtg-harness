@@ -7,8 +7,7 @@ export default defineConfig({
     name: 'MTG Harness',
     description:
       'Google Meet の離脱を確認し、自分が主催する会議にカレンダーの説明を自動投稿できます。',
-    permissions: ['storage', 'identity'],
-    host_permissions: ['https://www.googleapis.com/*'],
+    permissions: ['storage'],
   },
   vite: () => ({
     plugins: [licensePlugin()],

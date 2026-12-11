@@ -1,8 +1,7 @@
 import { browser } from 'wxt/browser';
 import type { Agenda } from './calendar';
 import { chatFrame, frameComposer, visibleChatFrames } from './embedded-chat';
-import { isMeetingHost } from './meet-host';
-import { chatComposer, chatText, openChat, pause, type ChatCommand } from './meet-chat';
+import { chatComposer, openChat, pause, type ChatCommand } from './meet-chat';
 
 interface Progress {
   expires: number;
@@ -42,14 +41,10 @@ async function target(
   }
 }
 
-export async function postAgenda(
-  agenda: Agenda,
-  email: string,
-  active: () => boolean,
-): Promise<void> {
-  const text = chatText(agenda.description);
+export async function postAgenda(agenda: Agenda, active: () => boolean): Promise<void> {
+  const text = agenda.description;
   if (!text) return;
-  const key = prefix + (await hash(`${email}\n${agenda.eventId}`));
+  const key = prefix + (await hash(agenda.eventId));
   const digest = await hash(text);
   // Meet tabs share this origin lock. Serializing lookup + write + click also
   // keeps overlapping joins and re-joins from racing each other's progress.
@@ -63,7 +58,7 @@ export async function postAgenda(
     let previous: Progress | undefined = saved[key] as Progress | undefined;
     if (previous && (previous.digest !== digest || previous.offset >= text.length)) return;
     const draft = await chatComposer(false)('probe');
-    if (draft === -1 || !active() || !(await isMeetingHost(active)) || !active()) return;
+    if (draft === -1 || !active()) return;
     const chat = await target(active);
     if (!chat) return;
     let offset = previous?.offset ?? 0;

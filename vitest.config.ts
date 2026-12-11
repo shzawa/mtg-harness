@@ -14,7 +14,6 @@ export default defineConfig({
             'tests/pr-preview.test.ts',
             'tests/build-plan.test.ts',
             'tests/calendar-agenda.test.ts',
-            'tests/calendar-auth.test.ts',
           ],
         },
       },

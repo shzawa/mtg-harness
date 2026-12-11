@@ -1,15 +1,57 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
-import { accessToken, connection } from '../utils/calendar-auth';
-import { findAgenda, meetingCode } from '../utils/calendar';
+import { calendarPort, meetingCode, type CalendarLookup } from '../utils/calendar';
+import { lookupInCalendar } from '../utils/calendar-tab';
 import { isChatUrl } from '../utils/embedded-chat';
 
 export default defineBackground(() => {
+  browser.runtime.onInstalled.addListener(async () => {
+    // Preserve the opt-in of an earlier preview, then discard its old connection.
+    const saved = await browser.storage.local.get(['calendarConnection', 'agendaPostingEnabled']);
+    if (saved.calendarConnection && saved.agendaPostingEnabled === undefined)
+      await browser.storage.local.set({ agendaPostingEnabled: true });
+    await browser.storage.local.remove('calendarConnection');
+    await browser.storage.session.remove(['calendarGrant', 'calendarProblem']);
+  });
+
+  browser.runtime.onConnect.addListener((port) => {
+    const sender = port.sender;
+    const code = meetingCode(sender?.url ?? '');
+    if (
+      port.name !== calendarPort ||
+      sender?.id !== browser.runtime.id ||
+      sender.frameId !== 0 ||
+      !code ||
+      sender.tab?.windowId === undefined
+    )
+      return;
+    const windowId = sender.tab.windowId;
+    const cancellation = new AbortController();
+    port.onDisconnect.addListener(() => cancellation.abort());
+    const receive = (request: CalendarLookup) => {
+      port.onMessage.removeListener(receive);
+      void (async () => {
+        if (
+          request.code !== code ||
+          !request.title?.trim() ||
+          (await browser.storage.local.get('agendaPostingEnabled')).agendaPostingEnabled !== true
+        )
+          return null;
+        return lookupInCalendar(request, windowId, cancellation.signal);
+      })()
+        .catch(() => null)
+        .then((agenda) => {
+          if (!cancellation.signal.aborted) port.postMessage(agenda);
+        });
+    };
+    port.onMessage.addListener(receive);
+  });
+
   browser.runtime.onMessage.addListener((request, sender) => {
     if (sender.id !== browser.runtime.id || sender.tab?.id === undefined || !sender.url) return;
     if (request.type === 'chat-document' && sender.frameId && isChatUrl(sender.url))
       return Promise.resolve(sender.documentId);
-    if (sender.frameId !== 0 || new URL(sender.url).origin !== 'https://meet.google.com') return;
+    if (sender.frameId !== 0 || !meetingCode(sender.url)) return;
     if (
       request.type === 'frame-command' &&
       typeof request.documentId === 'string' &&
@@ -19,32 +61,6 @@ export default defineBackground(() => {
         sender.tab.id,
         { type: 'edit-meeting-chat', action: request.action, text: request.text },
         { documentId: request.documentId },
-      );
-    }
-    if (
-      request.type === 'calendar-agenda' &&
-      meetingCode(sender.url) === request.code &&
-      request.code
-    ) {
-      return (async () => {
-        const account = await connection();
-        if (!account || account.email !== request.email) return null;
-        const token = await accessToken(account);
-        try {
-          return await findAgenda(request.code, account.email, token);
-        } catch (error) {
-          if (!(error instanceof Error) || error.message !== 'Calendar API: 401') throw error;
-          return findAgenda(request.code, account.email, await accessToken(account, true));
-        }
-      })().then(
-        async (agenda) => {
-          await browser.storage.session.remove('calendarProblem');
-          return agenda;
-        },
-        async (error: unknown) => {
-          await browser.storage.session.set({ calendarProblem: true });
-          throw error;
-        },
       );
     }
   });

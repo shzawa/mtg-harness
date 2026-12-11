@@ -191,29 +191,3 @@ export function chatComposer(embedded: boolean): ChatCommand {
     return true;
   };
 }
-
-// Parse into an inert template: markup is never inserted into the Meet document.
-export function chatText(description: string): string {
-  const template = document.createElement('template');
-  template.innerHTML = description;
-  const read = (node: Node): string => {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
-    if (!(node instanceof Element) || node.matches('script,style,template')) return '';
-    if (node.localName === 'br') return '\n';
-    const text = Array.from(node.childNodes, read).join('');
-    if (node.localName === 'a') {
-      const href = node.getAttribute('href') ?? '';
-      if (/^https?:\/\//i.test(href) && href !== text.trim())
-        return text.trim() ? `${text} (${href})` : href;
-    }
-    if (node.matches('li')) return `\n• ${text}\n`;
-    if (node.matches('div,p,ul,ol,h1,h2,h3,blockquote')) return `\n${text}\n`;
-    return text;
-  };
-  return Array.from(template.content.childNodes, read)
-    .join('')
-    .replace(/\u00a0/g, ' ')
-    .replace(/\r\n?/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}

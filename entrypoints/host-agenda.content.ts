@@ -1,92 +1,83 @@
 import { browser } from 'wxt/browser';
 import { defineContentScript } from 'wxt/utils/define-content-script';
-import { meetingCode, type Agenda } from '../utils/calendar';
-import { connection, type Connection } from '../utils/calendar-auth';
-import { accountEmail, joined, pause } from '../utils/meet-chat';
+import { meetingCode } from '../utils/calendar';
+import { requestAgenda } from '../utils/calendar-tab';
+import { accountEmail, chatComposer, joined } from '../utils/meet-chat';
+import { isMeetingHost, meetingName } from '../utils/meet-host';
 import { postAgenda } from '../utils/post-agenda';
 
 export default defineContentScript({
   matches: ['https://meet.google.com/*'],
   allFrames: false,
   main(ctx) {
-    let connected: string | undefined;
-    let route = '';
-    let email: string | undefined;
-    let joinedAt: number | undefined;
-    let attempt: AbortController | undefined;
+    let enabled = false;
+    let route = '',
+      email: string | undefined,
+      title: string | undefined;
+    let joinedAt: number | undefined, attempt: AbortController | undefined;
     function reset() {
       attempt?.abort();
       attempt = undefined;
+      joinedAt = undefined;
+      email = undefined;
+      title = undefined;
     }
     function update() {
-      if (!connected) return;
+      if (!enabled || ctx.isInvalid) return;
       const code = meetingCode(location.href);
       const accountHint = new URL(location.href).searchParams.get('authuser');
-      const scope = `${code ?? ''}:${accountHint ?? ''}`;
+      const scope = JSON.stringify([code, accountHint]);
       if (route !== scope) {
         reset();
         route = scope;
-        email = undefined;
-        joinedAt = undefined;
       }
       if (!code) return;
       const inCall = joined();
-      if (inCall) joinedAt ??= Date.now();
-      else joinedAt = undefined;
-      // An account control appearing much later must not trigger a mid-call post.
-      if (joinedAt && Date.now() - joinedAt > 45_000) return;
-      if (inCall && attempt) return;
-      const current = accountEmail();
-      if (current && email !== current) {
-        reset();
-        email = current;
+      if (!inCall && joinedAt !== undefined) reset();
+      if (inCall) {
+        joinedAt ??= Date.now();
+        if (attempt || Date.now() - joinedAt > 45_000) return;
       }
-      if (!inCall) {
-        if (attempt) email = current;
-        reset();
-        return;
-      }
-      if (attempt || email !== connected) return;
+      email =
+        accountEmail() ??
+        email ??
+        (accountHint?.includes('@') ? accountHint.toLowerCase() : undefined);
+      title = meetingName(code, !inCall) ?? title;
+      if (!inCall || !title) return;
       attempt = new AbortController();
       const signal = attempt.signal;
-      const account = email;
+      const request = { code, title, email, accountHint };
       const active = () =>
         !signal.aborted &&
         !ctx.signal.aborted &&
-        connected === account &&
+        enabled &&
+        joined() &&
         meetingCode(location.href) === code &&
         new URL(location.href).searchParams.get('authuser') === accountHint &&
         joinedAt !== undefined &&
-        Date.now() - joinedAt <= 45_000 &&
-        joined() &&
-        (accountEmail() ?? account) === account;
+        Date.now() - joinedAt < 45_000 &&
+        (!request.email || (accountEmail() ?? request.email) === request.email) &&
+        (meetingName(code, false) ?? request.title) === request.title;
       void (async () => {
-        for (let i = 0; i < 2 && active(); i++) {
-          let agenda: Agenda | null;
-          try {
-            agenda = await browser.runtime.sendMessage({
-              type: 'calendar-agenda',
-              code,
-              email: account,
-            });
-          } catch {
-            if (i === 0) await pause(1000);
-            continue;
-          }
-          if (agenda && active()) await postAgenda(agenda, account, active);
+        if (
+          (await chatComposer(false)('probe')) === -1 ||
+          !active() ||
+          !(await isMeetingHost(active)) ||
+          !active()
+        )
           return;
-        }
+        const agenda = await requestAgenda(request, signal);
+        if (agenda && active()) await postAgenda(agenda, active);
       })().catch(() => {
-        /* A closed tab/frame or invalidated extension cancels this join. */
+        /* A removed tab or invalidated extension cancels this admission. */
       });
     }
     let timer: number | undefined;
-    function configure(address?: string) {
+    function configure(value: boolean) {
       if (timer !== undefined) clearInterval(timer);
       reset();
-      email = undefined;
-      connected = address;
-      if (connected) {
+      enabled = value;
+      if (enabled) {
         update();
         timer = ctx.setInterval(update, 500);
       }
@@ -95,13 +86,14 @@ export default defineContentScript({
       changes,
       area,
     ) => {
-      if (area === 'local' && changes.calendarConnection)
-        configure((changes.calendarConnection.newValue as Connection | undefined)?.email);
+      if (area === 'local' && changes.agendaPostingEnabled)
+        configure(changes.agendaPostingEnabled.newValue === true);
     };
     browser.storage.onChanged.addListener(changed);
-    // Capture the pre-join account even if Join is clicked between timer ticks.
     ctx.addEventListener(document, 'click', update, { capture: true });
-    void connection().then((account) => configure(account?.email));
+    void browser.storage.local
+      .get('agendaPostingEnabled')
+      .then((s) => configure(s.agendaPostingEnabled === true));
     ctx.onInvalidated(() => {
       reset();
       browser.storage.onChanged.removeListener(changed);
