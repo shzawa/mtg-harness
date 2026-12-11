@@ -1,4 +1,5 @@
 import { browser } from 'wxt/browser';
+import { getAgendaMode, type AgendaMode } from './agenda-settings';
 import type { Agenda } from './calendar';
 import { chatFrame, frameComposer, visibleChatFrames } from './embedded-chat';
 import { chatComposer, openChat, pause, type ChatCommand } from './meet-chat';
@@ -6,7 +7,9 @@ import { chatComposer, openChat, pause, type ChatCommand } from './meet-chat';
 interface Progress {
   expires: number;
   digest: string;
+  // Offset counts sent text only. A draft is left under the host's control.
   offset: number;
+  drafted?: true;
 }
 const prefix = 'posted-agenda:';
 async function hash(value: string): Promise<string> {
@@ -41,7 +44,11 @@ async function target(
   }
 }
 
-export async function postAgenda(agenda: Agenda, active: () => boolean): Promise<void> {
+export async function writeAgendaToChat(
+  agenda: Agenda,
+  mode: Exclude<AgendaMode, 'off'>,
+  active: () => boolean,
+): Promise<void> {
   const text = agenda.description;
   if (!text) return;
   const key = prefix + (await hash(agenda.eventId));
@@ -55,13 +62,26 @@ export async function postAgenda(agenda: Agenda, active: () => boolean): Promise
       (name) => name.startsWith(prefix) && (saved[name] as Progress).expires <= Date.now(),
     );
     if (expired.length) await browser.storage.local.remove(expired);
-    let previous: Progress | undefined = saved[key] as Progress | undefined;
-    if (previous && (previous.digest !== digest || previous.offset >= text.length)) return;
+    const entry = saved[key] as Progress | undefined;
+    let previous = entry && entry.expires > Date.now() ? entry : undefined;
+    if (
+      previous &&
+      (previous.drafted || previous.digest !== digest || previous.offset >= text.length)
+    )
+      return;
     const draft = await chatComposer(false)('probe');
     if (draft === -1 || !active()) return;
     const chat = await target(active);
-    if (!chat) return;
+    if (!chat || !active() || Date.now() >= agenda.expires) return;
     let offset = previous?.offset ?? 0;
+    if (mode === 'draft') {
+      if (await chat.command('draft', text.slice(offset))) {
+        await browser.storage.local.set({
+          [key]: { digest, expires: agenda.expires, offset, drafted: true } satisfies Progress,
+        });
+      }
+      return;
+    }
     while (offset < text.length && active() && Date.now() < agenda.expires) {
       const message = nextMessage(text, offset, chat.limit);
       if (!message) return;
@@ -75,7 +95,8 @@ export async function postAgenda(agenda: Agenda, active: () => boolean): Promise
         const next = { digest, expires: agenda.expires, offset: offset + message.length };
         // Persist before dispatch: a tab closing after Send must not replay it.
         await browser.storage.local.set({ [key]: next });
-        if (active()) clicked = (await chat.command('send', message)) === true;
+        if ((await getAgendaMode()) === 'send' && active())
+          clicked = (await chat.command('send', message)) === true;
         if (!clicked) {
           if (previous) await browser.storage.local.set({ [key]: previous });
           else await browser.storage.local.remove(key);

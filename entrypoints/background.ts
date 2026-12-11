@@ -1,15 +1,13 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from 'wxt/utils/define-background';
+import { getAgendaMode } from '../utils/agenda-settings';
 import { calendarPort, meetingCode, type CalendarLookup } from '../utils/calendar';
 import { lookupInCalendar } from '../utils/calendar-tab';
 import { isChatUrl } from '../utils/embedded-chat';
 
 export default defineBackground(() => {
   browser.runtime.onInstalled.addListener(async () => {
-    // Preserve the opt-in of an earlier preview, then discard its old connection.
-    const saved = await browser.storage.local.get(['calendarConnection', 'agendaPostingEnabled']);
-    if (saved.calendarConnection && saved.agendaPostingEnabled === undefined)
-      await browser.storage.local.set({ agendaPostingEnabled: true });
+    // Drop credentials from the original Calendar API preview.
     await browser.storage.local.remove('calendarConnection');
     await browser.storage.session.remove(['calendarGrant', 'calendarProblem']);
   });
@@ -31,11 +29,7 @@ export default defineBackground(() => {
     const receive = (request: CalendarLookup) => {
       port.onMessage.removeListener(receive);
       void (async () => {
-        if (
-          request.code !== code ||
-          !request.title?.trim() ||
-          (await browser.storage.local.get('agendaPostingEnabled')).agendaPostingEnabled !== true
-        )
+        if (request.code !== code || !request.title?.trim() || (await getAgendaMode()) === 'off')
           return null;
         return lookupInCalendar(request, windowId, cancellation.signal);
       })()
@@ -55,7 +49,7 @@ export default defineBackground(() => {
     if (
       request.type === 'frame-command' &&
       typeof request.documentId === 'string' &&
-      ['probe', 'prepare', 'send', 'clear'].includes(request.action)
+      ['probe', 'draft', 'prepare', 'send', 'clear'].includes(request.action)
     ) {
       return browser.tabs.sendMessage(
         sender.tab.id,

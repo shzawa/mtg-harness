@@ -1,21 +1,22 @@
 import { browser } from 'wxt/browser';
+import { agendaSettingKeys, getAgendaMode } from '../../utils/agenda-settings';
 
-const enabled = document.querySelector<HTMLInputElement>('#enabled')!;
+const mode = document.querySelector<HTMLSelectElement>('#mode')!;
 const status = document.querySelector<HTMLElement>('#status')!;
 async function render() {
-  enabled.checked =
-    (await browser.storage.local.get('agendaPostingEnabled')).agendaPostingEnabled === true;
-  enabled.disabled = false;
+  mode.value = await getAgendaMode();
+  mode.disabled = false;
 }
-enabled.addEventListener('change', async () => {
-  enabled.disabled = true;
+mode.addEventListener('change', async () => {
+  mode.disabled = true;
   try {
-    await browser.storage.local.set({ agendaPostingEnabled: enabled.checked });
-    status.textContent = enabled.checked
-      ? '自動投稿をオンにしました。'
-      : '自動投稿をオフにしました。';
+    await browser.storage.local.set({ agendaMode: mode.value });
+    status.textContent = '設定を保存しました。';
   } finally {
     await render();
   }
+});
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && agendaSettingKeys.some((key) => key in changes)) void render();
 });
 void render();

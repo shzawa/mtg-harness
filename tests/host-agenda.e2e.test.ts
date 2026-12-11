@@ -26,7 +26,13 @@ const defaultDay = 'https://calendar.google.com/calendar/u/0/r/day?pli=1';
 
 type TestWorker = typeof globalThis & {
   chrome: {
-    storage: { local: { clear(): Promise<void>; set(value: object): Promise<void> } };
+    storage: {
+      local: {
+        clear(): Promise<void>;
+        set(value: object): Promise<void>;
+        get(key: string): Promise<Record<string, unknown>>;
+      };
+    };
     runtime: { getManifest(): { permissions: string[]; host_permissions?: string[] } };
     tabs: {
       query(_: object): Promise<{ id: number; active: boolean }[]>;
@@ -34,6 +40,21 @@ type TestWorker = typeof globalThis & {
     };
   };
 };
+
+async function resetSettings(values: object = {}) {
+  await worker.evaluate(async (settings) => {
+    const { local } = (globalThis as TestWorker).chrome.storage;
+    await local.clear();
+    await local.set(settings);
+  }, values);
+}
+
+async function optionsPage() {
+  const page = await context.newPage();
+  await page.goto(new URL('/options.html', worker.url()).href);
+  await expect.poll(() => page.getByLabel('入室時の予定の説明文').isEnabled()).toBe(true);
+  return page;
+}
 
 async function closedDays(count: number, exclude?: Page) {
   await expect
@@ -172,11 +193,7 @@ describe(
       days = [];
       delay = 0;
       accountFor = () => hostEmail;
-      await worker.evaluate(async () => {
-        const { local } = (globalThis as TestWorker).chrome.storage;
-        await local.clear();
-        await local.set({ agendaPostingEnabled: true });
-      });
+      await resetSettings({ agendaMode: 'send' });
     });
     afterEach(async () => {
       if (context)
@@ -458,33 +475,136 @@ describe(
       await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
     });
 
-    it('defaults to off and enables posting with a single checkbox and storage permission', async () => {
-      await worker.evaluate(() => (globalThis as TestWorker).chrome.storage.local.clear());
+    it('defaults to an editable draft and only sends after an explicit choice', async () => {
+      await resetSettings();
       const manifest = await worker.evaluate(() =>
         (globalThis as TestWorker).chrome.runtime.getManifest(),
       );
       expect(manifest.permissions).toEqual(['storage']);
       expect(manifest.host_permissions ?? []).toEqual([]);
-      const options = await context.newPage();
-      await options.goto(new URL('/options.html', worker.url()).href);
-      const box = options.locator('#enabled');
-      await expect.poll(() => box.isEnabled()).toBe(true);
-      expect(await box.isChecked()).toBe(false);
+      const options = await optionsPage();
+      const mode = options.getByLabel('入室時の予定の説明文');
+      expect(await mode.inputValue()).toBe('draft');
       const page = await room();
       await enter(page);
-      await page.waitForTimeout(650);
-      expect(days).toEqual([]);
-      await page.locator('#leave').click();
-      await box.check();
+      const input = page.locator('textarea');
+      await expect.poll(() => input.inputValue()).toBe(expectedPost);
+      expect(await observedPosts(page)).toEqual([]);
+
+      await mode.selectOption('send');
       await expect
-        .poll(() => options.locator('#status').textContent())
-        .toBe('自動投稿をオンにしました。');
+        .poll(() => options.getByRole('status').textContent())
+        .toBe('設定を保存しました。');
+      await input.fill('自分で編集した議題');
+      expect(await observedPosts(page)).toEqual([]);
+      await page.getByRole('button', { name: '送信', exact: true }).click();
+      expect(await observedPosts(page)).toEqual(['自分で編集した議題']);
+      await page.reload();
       await enter(page);
-      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
-      await box.uncheck();
+      await closedDays(2);
+      expect(await observedPosts(page)).toEqual([]);
+      expect(await input.inputValue()).toBe('');
+
+      events = [dayEvent({ id: 'next-event', description: '次回は自動送信' })];
+      await page.locator('#leave').click();
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual(['次回は自動送信']);
+      await mode.selectOption('off');
       await expect
-        .poll(() => options.locator('#status').textContent())
-        .toBe('自動投稿をオフにしました。');
+        .poll(() =>
+          worker.evaluate(() => (globalThis as TestWorker).chrome.storage.local.get('agendaMode')),
+        )
+        .toEqual({ agendaMode: 'off' });
+      const other = await room();
+      await enter(other);
+      await other.waitForTimeout(750);
+      expect(days).toHaveLength(3);
+      expect(await other.locator('#panel').isHidden()).toBe(true);
+    });
+
+    it('leaves the full description editable even when it exceeds the send limit or no Send control is available', async () => {
+      await resetSettings();
+      const page = await room({ limit: 6 });
+      await page.locator('form button').evaluate((button) => button.remove());
+      await enter(page);
+      await expect.poll(() => page.locator('textarea').inputValue()).toBe(expectedPost);
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it('leaves an editable draft in embedded Chat without sending', async () => {
+      await resetSettings();
+      const page = await room({ framed: true });
+      await enter(page);
+      const chat = page.frameLocator('#panel iframe');
+      const draft = chat.getByRole('textbox');
+      await expect.poll(() => draft.innerText()).toBe(expectedPost);
+      expect(await chat.locator('#messages li').count()).toBe(0);
+      await draft.fill('編集して送信');
+      await chat.getByRole('button', { name: '送信' }).click();
+      expect(await chat.locator('#messages li').allTextContents()).toEqual(['編集して送信']);
+    });
+
+    it('hands a draft to only one tab and respects a draft the host clears', async () => {
+      await resetSettings();
+      const [a, b] = await Promise.all([room(), room()]);
+      await Promise.all([enter(a), enter(b)]);
+      const drafts = async () =>
+        Promise.all([a.locator('textarea').inputValue(), b.locator('textarea').inputValue()]);
+      await expect.poll(async () => (await drafts()).filter(Boolean)).toEqual([expectedPost]);
+      await closedDays(2);
+      const drafted = (await drafts())[0] ? a : b;
+      await drafted.locator('textarea').fill('');
+      await drafted.locator('#leave').click();
+      await enter(drafted);
+      await closedDays(3);
+      expect(await drafts()).toEqual(['', '']);
+      expect([...(await observedPosts(a)), ...(await observedPosts(b))]).toEqual([]);
+    });
+
+    it('retains text entered by the host while Calendar is loading', async () => {
+      await resetSettings();
+      delay = 1400;
+      const page = await room();
+      await enter(page);
+      await expect.poll(() => clicks.length).toBe(1);
+      await page.locator('#chat').click();
+      await page.locator('textarea').fill('書きかけのメモ');
+      await closedDays(1);
+      expect(await page.locator('textarea').inputValue()).toBe('書きかけのメモ');
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it('cancels an in-flight send when the host switches to drafts', async () => {
+      delay = 1400;
+      const options = await optionsPage();
+      const page = await room();
+      await enter(page);
+      await expect.poll(() => clicks.length).toBe(1);
+      await options.getByLabel('入室時の予定の説明文').selectOption('draft');
+      await closedDays(1);
+      expect(await observedPosts(page)).toEqual([]);
+      expect(await page.locator('#panel').isHidden()).toBe(true);
+      await page.locator('#leave').click();
+      await enter(page);
+      await expect.poll(() => page.locator('textarea').inputValue()).toBe(expectedPost);
+      expect(await observedPosts(page)).toEqual([]);
+    });
+
+    it.each([
+      [true, 'draft'],
+      [false, 'off'],
+    ] as const)('treats the older preview preference %s as %s', async (legacy, expected) => {
+      await resetSettings({ agendaPostingEnabled: legacy });
+      const options = await optionsPage();
+      expect(await options.getByLabel('入室時の予定の説明文').inputValue()).toBe(expected);
+      const page = await room();
+      await enter(page);
+      if (!legacy) await page.waitForTimeout(750);
+      await expect
+        .poll(() => page.locator('textarea').inputValue())
+        .toBe(legacy ? expectedPost : '');
+      expect(days).toHaveLength(legacy ? 1 : 0);
+      expect(await observedPosts(page)).toEqual([]);
     });
 
     it('posts long descriptions in order without breaking a surrogate pair', async () => {

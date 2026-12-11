@@ -149,7 +149,7 @@ function sendButton(input: Editor): HTMLElement | undefined {
     if (parent.matches('form,[role="complementary"],[role="dialog"]')) break;
   }
 }
-export type ChatAction = 'probe' | 'prepare' | 'send' | 'clear';
+export type ChatAction = 'probe' | 'draft' | 'prepare' | 'send' | 'clear';
 export type ChatCommand = (action: ChatAction, text?: string) => Promise<boolean | number>;
 export const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -163,10 +163,11 @@ export function chatComposer(embedded: boolean): ChatCommand {
       if (hasDraft(input)) return -1;
       return input instanceof HTMLTextAreaElement && input.maxLength > 0 ? input.maxLength : 0;
     }
-    if (action === 'prepare') {
+    if (action === 'draft' || action === 'prepare') {
       if (!input || !text || hasDraft(input)) return false;
-      prepared = { input, text };
+      prepared = action === 'prepare' ? { input, text } : undefined;
       setContents(input, text);
+      if (action === 'draft') return input.isConnected && contents(input) === text;
       for (let i = 0; i < 30; i++) {
         if (!input.isConnected || contents(input) !== text) return false;
         if (sendButton(input)) return true;
@@ -182,6 +183,7 @@ export function chatComposer(embedded: boolean): ChatCommand {
       setContents(ownDraft, '');
       return true;
     }
+    if (action !== 'send') return false;
     const button = input === ownDraft && sendButton(input);
     if (!button) {
       setContents(ownDraft, '');

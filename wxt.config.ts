@@ -6,7 +6,7 @@ export default defineConfig({
   manifest: {
     name: 'MTG Harness',
     description:
-      'Google Meet の離脱を確認し、自分が主催する会議にカレンダーの説明を自動投稿できます。',
+      'Google Meet の離脱を確認し、主催する会議の予定の説明をチャットに下書きします。自動送信も選べます。',
     permissions: ['storage'],
   },
   vite: () => ({

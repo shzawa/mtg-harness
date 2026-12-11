@@ -20,20 +20,28 @@
       h1 {
         font-size: 1.4rem;
       }
-      label {
-        display: flex;
-        align-items: center;
-        gap: 0.5rem;
+      label,
+      select {
+        display: block;
+      }
+      select {
+        margin-top: 0.3rem;
+        font: inherit;
       }
     </style>
   </head>
   <body>
     <main>
       <h1>主催する Meet のチャット</h1>
-      <label
-        ><input id="enabled" type="checkbox" disabled />
-        入室時にカレンダーの予定の説明を自動投稿する</label
-      >
+      <label for="mode">入室時の予定の説明文</label>
+      <select id="mode" disabled>
+        <option value="draft">チャットに下書きする（既定）</option>
+        <option value="send">チャットに自動送信する</option>
+        <option value="off">何もしない</option>
+      </select>
+      <p>
+        下書きはチャットの入力欄で編集してから、自分で送信できます。設定の変更は次の入室から適用されます。
+      </p>
       <p>
         ブラウザで Google
         カレンダーにログインしておいてください。入室時に日表示をバックグラウンドで開き、会議と同名の予定の説明欄を読み取ります。予定に参加リンクがあるときは、会議コードも照合します。
