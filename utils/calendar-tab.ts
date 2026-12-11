@@ -7,15 +7,16 @@ import {
   type CalendarLookup,
 } from './calendar';
 
-export type CalendarResult = Agenda | 'wrong-account' | null;
+export type CalendarResult = Agenda | 'wrong-account' | 'taken-over' | null;
+type MeetingTab = { windowId: number; openerTabId: number };
 
-// A port ties the helper tab to this particular admission, including cancellation
+// A port ties the helper tab to the current meeting, including cancellation
 // on leaving the call, changing routes, disabling the feature or closing the Meet tab.
-export function requestAgenda(
+export async function requestAgenda(
   request: CalendarLookup,
   signal: AbortSignal,
 ): Promise<Agenda | null> {
-  if (signal.aborted) return Promise.resolve(null);
+  if (signal.aborted) return null;
   const port = browser.runtime.connect({ name: calendarPort });
   return new Promise((resolve) => {
     const finish = (agenda: Agenda | null) => {
@@ -35,10 +36,11 @@ export function requestAgenda(
 async function readDayTab(
   url: string,
   request: CalendarLookup,
-  windowId: number,
+  meetingTab: MeetingTab,
   signal: AbortSignal,
-): Promise<CalendarResult> {
-  const tab = await browser.tabs.create({ windowId, url: 'about:blank', active: false });
+): Promise<Exclude<CalendarResult, 'taken-over'>> {
+  // Google Calendar opens the event details only while the tab is visible.
+  const tab = await browser.tabs.create({ ...meetingTab, url, active: true });
   if (tab.id === undefined) return null;
   const id = tab.id;
   let owned = true;
@@ -50,23 +52,9 @@ async function readDayTab(
   const removed = (tabId: number) => {
     if (tabId === id) owned = false;
   };
-  // If the user takes over this tab, leave it open and stop using its contents.
-  const activated: Parameters<typeof browser.tabs.onActivated.addListener>[0] = ({ tabId }) => {
-    if (tabId === id) {
-      owned = false;
-      void browser.tabs
-        .sendMessage(id, { type: 'calendar-cancel' }, { frameId: 0 })
-        .catch(() => {});
-    }
-  };
   browser.tabs.onRemoved.addListener(removed);
-  browser.tabs.onActivated.addListener(activated);
   signal.addEventListener('abort', close, { once: true });
   try {
-    // Establish ownership and cancellation before navigating the tab.
-    if ((await browser.tabs.get(id)).active) owned = false;
-    if (!owned || signal.aborted) return null;
-    await browser.tabs.update(id, { url });
     let completeSince: number | undefined;
     while (owned && !signal.aborted) {
       const ready = await browser.tabs
@@ -79,6 +67,10 @@ async function readDayTab(
           { type: 'read-calendar-event', request },
           { frameId: 0 },
         );
+        if (result === 'taken-over') {
+          owned = false;
+          return null;
+        }
         return owned && !signal.aborted ? result : null;
       }
       const page = await browser.tabs.get(id);
@@ -92,24 +84,23 @@ async function readDayTab(
   } finally {
     signal.removeEventListener('abort', close);
     browser.tabs.onRemoved.removeListener(removed);
-    browser.tabs.onActivated.removeListener(activated);
     await close();
   }
 }
 
 export async function lookupInCalendar(
   request: CalendarLookup,
-  windowId: number,
+  meetingTab: MeetingTab,
   cancellation: AbortSignal,
 ): Promise<Agenda | null> {
   const signal = AbortSignal.any([cancellation, AbortSignal.timeout(lookupTimeout)]);
   if (signal.aborted) return null;
   const url = calendarDayUrl(request.accountHint);
-  const result = await readDayTab(url, request, windowId, signal);
+  const result = await readDayTab(url, request, meetingTab, signal);
   if (result !== 'wrong-account') return result;
   if (!request.email || signal.aborted) return null;
   const retryUrl = calendarDayUrl(request.email);
   if (retryUrl === url) return null;
-  const retry = await readDayTab(retryUrl, request, windowId, signal);
+  const retry = await readDayTab(retryUrl, request, meetingTab, signal);
   return retry === 'wrong-account' ? null : retry;
 }

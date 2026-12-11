@@ -20,10 +20,10 @@ export default defineBackground(() => {
       sender?.id !== browser.runtime.id ||
       sender.frameId !== 0 ||
       !code ||
-      sender.tab?.windowId === undefined
+      sender.tab?.id === undefined
     )
       return;
-    const windowId = sender.tab.windowId;
+    const meetingTab = { windowId: sender.tab.windowId, openerTabId: sender.tab.id };
     const cancellation = new AbortController();
     port.onDisconnect.addListener(() => cancellation.abort());
     const receive = (request: CalendarLookup) => {
@@ -31,7 +31,7 @@ export default defineBackground(() => {
       void (async () => {
         if (request.code !== code || !request.title?.trim() || (await getAgendaMode()) === 'off')
           return null;
-        return lookupInCalendar(request, windowId, cancellation.signal);
+        return lookupInCalendar(request, meetingTab, cancellation.signal);
       })()
         .catch(() => null)
         .then((agenda) => {

@@ -15,20 +15,30 @@ export default defineContentScript({
       // Only the service worker addresses the new helper tab. Ordinary Calendar
       // tabs never inspect or click an event in response to page activity.
       if (sender.id !== browser.runtime.id || sender.tab) return;
-      if (message.type === 'calendar-cancel') {
-        reading?.abort();
-        return;
-      }
       if (!isCalendarDay(location.href)) return;
       if (message.type === 'calendar-ready') return Promise.resolve(true);
       if (message.type === 'read-calendar-event' && !reading) {
-        reading = new AbortController();
-        return readCalendarPopup(
-          message.request,
-          AbortSignal.any([ctx.signal, reading.signal, AbortSignal.timeout(lookupTimeout)]),
-        ).finally(() => {
-          reading = undefined;
-        });
+        const controller = new AbortController();
+        reading = controller;
+        const signal = AbortSignal.any([
+          ctx.signal,
+          controller.signal,
+          AbortSignal.timeout(lookupTimeout),
+        ]);
+        let takenOver = false;
+        const takeOver = (event: Event) => {
+          if (!event.isTrusted) return;
+          takenOver = true;
+          controller.abort();
+        };
+        document.addEventListener('pointerdown', takeOver, { capture: true, signal });
+        document.addEventListener('keydown', takeOver, { capture: true, signal });
+        return readCalendarPopup(message.request, signal)
+          .then((agenda) => (takenOver ? 'taken-over' : agenda))
+          .finally(() => {
+            controller.abort();
+            reading = undefined;
+          });
       }
     };
     browser.runtime.onMessage.addListener(listener);

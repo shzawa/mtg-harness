@@ -34,10 +34,6 @@ type TestWorker = typeof globalThis & {
       };
     };
     runtime: { getManifest(): { permissions: string[]; host_permissions?: string[] } };
-    tabs: {
-      query(_: object): Promise<{ id: number; active: boolean }[]>;
-      update(id: number, props: { active: boolean }): Promise<unknown>;
-    };
   };
 };
 
@@ -93,6 +89,7 @@ interface Room {
   framed?: boolean;
   limit?: number;
   draft?: string;
+  displayedTitle?: string;
 }
 async function room({
   account = hostEmail,
@@ -101,6 +98,7 @@ async function room({
   framed = false,
   limit,
   draft,
+  displayedTitle,
 }: Room = {}) {
   const page = await context.newPage();
   const chat = framed
@@ -110,7 +108,8 @@ async function room({
     route.fulfill({
       contentType: 'text/html',
       body: `
-    <!doctype html><html lang="ja"><meta charset="utf-8"><title>Meet - ${roomName}</title>
+    <!doctype html><html lang="ja"><meta charset="utf-8"><title>Meet - ${displayedTitle ? 'abc-defg-hij' : roomName}</title>
+    ${displayedTitle ? '<h1 data-meeting-title>' + displayedTitle + '</h1>' : ''}
     <aside id="account"><span>${account}</span><button>アカウントを切り替え</button></aside>
     <button id="join">参加</button>
     <main id="call" hidden>
@@ -212,32 +211,44 @@ describe(
       }
     });
 
-    it('opens a separate inactive day tab, copies only the description and leaves the existing calendar alone', async () => {
+    it('opens the day in the foreground and caches only the description before joining', async () => {
       const ordinary = await context.newPage();
       await ordinary.goto(defaultDay);
+      delay = 1200;
       const page = await room();
-      await expect.poll(() => days.length).toBe(1);
-      const activeTab = () =>
-        worker.evaluate(
-          async () =>
-            (
-              await (globalThis as TestWorker).chrome.tabs.query({
-                active: true,
-                currentWindow: true,
-              })
-            )[0]?.id,
-        );
-      const before = await activeTab();
-      expect(clicks).toEqual([]);
-      delay = 450;
-      await enter(page);
-      await expect.poll(() => clicks).toEqual(['occurrence-one']);
-      expect(await activeTab()).toBe(before);
-      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      await expect.poll(() => days.length).toBe(2);
+      const helper = days[1]!;
+      expect(helper.url()).toBe(defaultDay);
+      expect(await helper.evaluate(() => document.visibilityState)).toBe('visible');
       await closedDays(1, ordinary);
-      expect(days[1]?.url()).toBe(defaultDay);
+      expect(clicks).toEqual(['occurrence-one']);
+      expect(await page.locator('#join').isVisible()).toBe(true);
+      expect(await observedPosts(page)).toEqual([]);
       expect(ordinary.isClosed()).toBe(false);
       expect(await ordinary.locator('.pdqVLc').count()).toBe(0);
+
+      events = [dayEvent({ description: '取得後に更新された説明' })];
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
+      expect(days).toHaveLength(2);
+    });
+
+    it('discards a cached description when the tab navigates to another meeting', async () => {
+      const page = await room();
+      await closedDays(1);
+      const nextTitle = '次の会議';
+      const nextRoom = 'https://meet.google.com/xyz-qrst-uvw';
+      events = [dayEvent({ title: nextTitle, link: nextRoom, description: '次の会議の説明' })];
+      await page.evaluate(
+        ({ title, url }) => {
+          document.title = 'Meet - ' + title;
+          history.replaceState(null, '', url);
+        },
+        { title: nextTitle, url: nextRoom },
+      );
+      await closedDays(2);
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual(['次の会議の説明']);
     });
 
     it('posts once across simultaneous hosts, reload and rejoin, then posts for a new occurrence', async () => {
@@ -286,14 +297,9 @@ describe(
     it('uses the displayed room name when the browser tab only contains the meeting code', async () => {
       const title = '表示された会議名';
       events = [dayEvent({ title })];
-      const page = await room();
-      await page.evaluate((name) => {
-        document.title = 'Meet - abc-defg-hij';
-        const heading = document.createElement('h1');
-        heading.dataset.meetingTitle = name;
-        heading.textContent = name;
-        document.querySelector('#call')!.append(heading);
-      }, title);
+      const page = await room({ displayedTitle: title });
+      await closedDays(1);
+      expect(clicks).toEqual(['occurrence-one']);
       await enter(page);
       await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
     });
@@ -317,10 +323,12 @@ describe(
           }),
         { times: 1 },
       );
+      const redirected = context.waitForEvent(
+        'request',
+        (request) => request.url() === 'https://accounts.google.com/ServiceLogin',
+      );
       const page = await room();
-      const opened = context.waitForEvent('page');
-      await enter(page);
-      const tab = await opened;
+      const tab = (await redirected).frame().page();
       await expect.poll(() => tab.isClosed(), { timeout: 10000 }).toBe(true);
       expect(clicks).toEqual([]);
       expect(await observedPosts(page)).toEqual([]);
@@ -381,15 +389,16 @@ describe(
       await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
     });
 
-    it.each(['共同主催者', 'Guest'])('does not read Calendar for a %s', async (role) => {
+    it.each(['共同主催者', 'Guest'])('never writes to chat for a %s', async (role) => {
       const page = await room({ role });
+      await closedDays(1);
       await enter(page);
       await page.waitForFunction(
         () =>
           document.querySelector('#people')?.getAttribute('aria-pressed') === 'false' &&
           document.querySelector('#people')?.hasAttribute('data-was-open'),
       );
-      expect(days).toEqual([]);
+      expect(await page.locator('#panel').isHidden()).toBe(true);
       expect(await observedPosts(page)).toEqual([]);
     });
 
@@ -416,32 +425,31 @@ describe(
 
     it('preserves a draft and cancels the helper when the host leaves during popup loading', async () => {
       const first = await room({ draft: '書きかけ' });
+      await closedDays(1);
       await enter(first);
       await first.waitForTimeout(650);
       expect(await first.locator('textarea').inputValue()).toBe('書きかけ');
-      expect(days).toEqual([]);
       delay = 1600;
       const second = await room();
       await enter(second);
-      await expect.poll(() => clicks.length).toBe(1);
+      await expect.poll(() => clicks.length).toBe(2);
       await second.locator('#leave').click();
-      await closedDays(1);
+      await closedDays(2);
       expect(await observedPosts(second)).toEqual([]);
       expect(await observedPosts(first)).toEqual([]);
     });
 
-    it('stops if the user takes over the helper and leaves that tab open', async () => {
+    it('stops if the user interacts with the helper and leaves that tab open', async () => {
       delay = 1500;
       const page = await room();
-      await enter(page);
       await expect.poll(() => clicks.length).toBe(1);
-      await worker.evaluate(async () => {
-        const { tabs } = (globalThis as TestWorker).chrome;
-        const helper = (await tabs.query({})).sort((a, b) => b.id - a.id)[0]!;
-        await tabs.update(helper.id, { active: true });
-      });
-      await days[0]!.locator('#xDetDlgDesc').waitFor();
-      expect(days[0]!.isClosed()).toBe(false);
+      const helper = days[0]!;
+      await helper.getByText('GMT+09', { exact: true }).click();
+      await helper.locator('#xDetDlgDesc').waitFor();
+      expect(helper.isClosed()).toBe(false);
+      await enter(page);
+      await page.waitForTimeout(550);
+      expect(await page.locator('#panel').isHidden()).toBe(true);
       expect(await observedPosts(page)).toEqual([]);
     });
 

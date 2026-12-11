@@ -2,7 +2,7 @@ import { browser } from 'wxt/browser';
 import { defineContentScript } from 'wxt/utils/define-content-script';
 import { writeAgendaToChat } from '../utils/agenda-chat';
 import { agendaSettingKeys, getAgendaMode, type AgendaMode } from '../utils/agenda-settings';
-import { meetingCode } from '../utils/calendar';
+import { meetingCode, type Agenda, type CalendarLookup } from '../utils/calendar';
 import { requestAgenda } from '../utils/calendar-tab';
 import { accountEmail, chatComposer, joined } from '../utils/meet-chat';
 import { isMeetingHost, meetingName } from '../utils/meet-host';
@@ -13,17 +13,22 @@ export default defineContentScript({
   main(ctx) {
     let mode: AgendaMode | undefined;
     let skipUntilLeave: string | undefined;
-    let route = '',
-      email: string | undefined,
-      title: string | undefined;
-    let joinedAt: number | undefined, attempt: AbortController | undefined;
+    let route = '';
+    let lookup:
+      | { request: CalendarLookup; controller: AbortController; result: Promise<Agenda | null> }
+      | undefined;
+    let joinedAt: number | undefined;
+    let deliveryStarted = false;
+    let leftCall = false;
+
     function reset() {
-      attempt?.abort();
-      attempt = undefined;
+      lookup?.controller.abort();
+      lookup = undefined;
       joinedAt = undefined;
-      email = undefined;
-      title = undefined;
+      deliveryStarted = false;
+      leftCall = false;
     }
+
     function update() {
       if (!mode || mode === 'off' || ctx.isInvalid) return;
       const code = meetingCode(location.href);
@@ -37,26 +42,47 @@ export default defineContentScript({
         skipUntilLeave = undefined;
         return;
       }
+
       const inCall = joined();
-      if (inCall && skipUntilLeave === code) return;
+      if (skipUntilLeave === code) {
+        if (inCall) return;
+        leftCall = true;
+      }
       skipUntilLeave = undefined;
-      if (!inCall && joinedAt !== undefined) reset();
+      if (!inCall && joinedAt !== undefined) {
+        reset();
+        leftCall = true;
+      }
+      // Leaving Meet may keep the same URL and title. Wait for another admission
+      // or a new page before opening Calendar again.
+      if (!inCall && leftCall) return;
       if (inCall) {
         joinedAt ??= Date.now();
-        if (attempt || Date.now() - joinedAt > 45_000) return;
+        if (deliveryStarted || Date.now() - joinedAt >= 45_000) return;
       }
-      email =
+
+      const title = meetingName(code, !inCall) ?? lookup?.request.title;
+      if (!title) return;
+      const email =
         accountEmail() ??
-        email ??
+        lookup?.request.email ??
         (accountHint?.includes('@') ? accountHint.toLowerCase() : undefined);
-      title = meetingName(code, !inCall) ?? title;
-      if (!inCall || !title) return;
-      attempt = new AbortController();
-      const signal = attempt.signal;
-      const request = { code, title, email, accountHint };
+      if (!lookup || lookup.request.title !== title || lookup.request.email !== email) {
+        lookup?.controller.abort();
+        const controller = new AbortController();
+        const request = { code, title, email, accountHint };
+        // The description stays in this document until the host joins or the scope changes.
+        const result = requestAgenda(request, controller.signal).catch(() => null);
+        lookup = { request, controller, result };
+      }
+      if (!inCall) return;
+
+      deliveryStarted = true;
+      const prepared = lookup;
       const admissionMode = mode;
       const active = () =>
-        !signal.aborted &&
+        lookup === prepared &&
+        !prepared.controller.signal.aborted &&
         !ctx.signal.aborted &&
         mode === admissionMode &&
         joined() &&
@@ -64,18 +90,20 @@ export default defineContentScript({
         new URL(location.href).searchParams.get('authuser') === accountHint &&
         joinedAt !== undefined &&
         Date.now() - joinedAt < 45_000 &&
-        (!request.email || (accountEmail() ?? request.email) === request.email) &&
-        (meetingName(code, false) ?? request.title) === request.title;
+        (!email || (accountEmail() ?? email) === email) &&
+        (meetingName(code, false) ?? title) === title;
       void (async () => {
+        const agenda = await prepared.result;
         if (
+          !agenda ||
+          !active() ||
           (await chatComposer(false)('probe')) === -1 ||
           !active() ||
           !(await isMeetingHost(active)) ||
           !active()
         )
           return;
-        const agenda = await requestAgenda(request, signal);
-        if (agenda && active()) await writeAgendaToChat(agenda, admissionMode, active);
+        await writeAgendaToChat(agenda, admissionMode, active);
       })().catch(() => {
         /* A removed tab or invalidated extension cancels this admission. */
       });
