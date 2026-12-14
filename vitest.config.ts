@@ -13,6 +13,7 @@ export default defineConfig({
             'tests/check-actions.test.ts',
             'tests/pr-preview.test.ts',
             'tests/build-plan.test.ts',
+            'tests/calendar-agenda.test.ts',
           ],
         },
       },
@@ -20,8 +21,9 @@ export default defineConfig({
         test: {
           name: 'e2e',
           environment: 'node',
-          include: ['tests/e2e.test.ts'],
+          include: ['tests/e2e.test.ts', 'tests/host-agenda.e2e.test.ts'],
           fileParallelism: false,
+          expect: { poll: { timeout: 5_000 } },
           hookTimeout: 30_000,
         },
       },
