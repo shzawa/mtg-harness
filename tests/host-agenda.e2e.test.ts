@@ -90,6 +90,8 @@ interface Room {
   limit?: number;
   draft?: string;
   displayedTitle?: string;
+  lobbyPrompt?: string;
+  ignoreFirstChatClick?: boolean;
 }
 async function room({
   account = hostEmail,
@@ -99,6 +101,8 @@ async function room({
   limit,
   draft,
   displayedTitle,
+  lobbyPrompt,
+  ignoreFirstChatClick = false,
 }: Room = {}) {
   const page = await context.newPage();
   const chat = framed
@@ -108,8 +112,9 @@ async function room({
     route.fulfill({
       contentType: 'text/html',
       body: `
-    <!doctype html><html lang="ja"><meta charset="utf-8"><title>Meet - ${displayedTitle ? 'abc-defg-hij' : roomName}</title>
+    <!doctype html><html lang="ja"><meta charset="utf-8"><title>${lobbyPrompt ? '' : 'Meet - ' + (displayedTitle ? 'abc-defg-hij' : roomName)}</title>
     ${displayedTitle ? '<h1 data-meeting-title>' + displayedTitle + '</h1>' : ''}
+    ${lobbyPrompt ? '<h1 class="u6vdEc">' + lobbyPrompt + '</h1>' : ''}
     <aside id="account"><span>${account}</span><button>アカウントを切り替え</button></aside>
     <button id="join">参加</button>
     <main id="call" hidden>
@@ -123,8 +128,13 @@ async function room({
       const el = (id) => document.getElementById(id);
       el('join').onclick = () => { el('call').hidden = false; el('account').hidden = el('join').hidden = true; };
       el('leave').onclick = () => { el('call').hidden = true; el('account').hidden = el('join').hidden = false; };
+      let ignoreFirstChatClick = ${ignoreFirstChatClick};
       for (const [button,panel] of [['people','roster'],['chat','panel']]) {
         el(button).onclick = () => {
+          if (button === 'chat' && ignoreFirstChatClick) {
+            ignoreFirstChatClick = false;
+            return;
+          }
           el(panel).hidden = !el(panel).hidden;
           if (!el(panel).hidden) el(button).setAttribute('data-was-open','');
           el(button).setAttribute('aria-pressed', String(!el(panel).hidden));
@@ -293,6 +303,19 @@ describe(
       await enter(page);
       await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
       expect(clicks).toEqual(['other-room', 'correct']);
+    });
+
+    it('waits for the meeting title when Meet is still showing its join prompt', async () => {
+      const page = await room({ lobbyPrompt: '参加の準備は整いましたか？' });
+      await page.waitForTimeout(650);
+      expect(days).toEqual([]);
+      await page.evaluate((title) => {
+        document.title = 'Meet - ' + title;
+      }, roomName);
+      await closedDays(1);
+      expect(clicks).toEqual(['occurrence-one']);
+      await enter(page);
+      await expect.poll(() => observedPosts(page)).toEqual([expectedPost]);
     });
 
     it('uses the displayed room name when the browser tab only contains the meeting code', async () => {
@@ -494,7 +517,7 @@ describe(
       const options = await optionsPage();
       const mode = options.getByLabel('入室時の予定の説明文');
       expect(await mode.inputValue()).toBe('draft');
-      const page = await room();
+      const page = await room({ ignoreFirstChatClick: true });
       await enter(page);
       const input = page.locator('textarea');
       await expect.poll(() => input.inputValue()).toBe(expectedPost);

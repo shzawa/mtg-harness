@@ -21,7 +21,7 @@ export function meetingName(code: string): string | undefined {
       (name) =>
         name &&
         name.toLowerCase() !== code &&
-        !/^(?:(?:Google )?Meet|Meeting details|info(?:_outline)?|会議の詳細|ミーティングの詳細|Ready to join\??|参加の準備(?:はできましたか|が整いました)[?？]?|通話から退出しました|You left the meeting|\d{1,2}:\d{2}(?:\s*[ap]m)?)$/i.test(
+        !/^(?:(?:Google )?Meet|Meeting details|info(?:_outline)?|会議の詳細|ミーティングの詳細|Ready to join\??|参加の準備(?:はできましたか|は整いましたか|が整いました)[?？]?|通話から退出しました|You left the meeting|\d{1,2}:\d{2}(?:\s*[ap]m)?)$/i.test(
           name,
         ),
     );

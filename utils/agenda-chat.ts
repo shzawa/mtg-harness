@@ -33,13 +33,18 @@ async function target(
   const local = chatComposer(false);
   const visibleBeforeOpen = visibleChatFrames();
   const wasOpen = !!chatFrame(visibleBeforeOpen, true);
-  if ((await local('probe')) === false && !wasOpen) openChat();
+  let nextOpenAttempt = 0;
   for (let i = 0; i < 40 && active(); i++) {
     const frame = chatFrame(visibleBeforeOpen, wasOpen);
     const command = frame ? await frameComposer(frame) : local;
     const result = await command?.('probe');
     if (typeof result === 'number')
       return result < 0 ? undefined : { command: command!, limit: result };
+    // Meet can drop the click while the participants panel is closing.
+    if (!frame && !wasOpen && active() && Date.now() >= nextOpenAttempt) {
+      openChat();
+      nextOpenAttempt = Date.now() + 650;
+    }
     await pause(100);
   }
 }
